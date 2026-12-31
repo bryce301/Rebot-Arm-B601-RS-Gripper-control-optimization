@@ -108,7 +108,12 @@ Remove any object and command the motor directly with KP = KD = 0. Log every con
 | Changing torque within one trial, coasting at zero torque, reverse braking | Friction and braking behaviour |
 | Slow torque ramps from rest at different positions | Torque needed to start moving |
 
-We used 175 trials with torques up to 1.4 Nm and split them by whole trials: 91 for fitting, 43 for validation and 41 for the final test.
+We recorded two sets, 355 trials in total, with torques up to 3.0 Nm:
+
+| Set | Torque | Trials | Used for |
+|---|---|---:|---|
+| Base | up to 1.4 Nm | 175 | Parameters: 91 for fitting, 43 for validation, 41 for testing |
+| High torque | 0.9–3.0 Nm, driving and braking | 180 | Checking that the parameters hold up to the 3.0 Nm the controller uses |
 
 Begin with low torque and short moves. Stop each trial with motor-side damping, and leave enough room before the ends of travel.
 
@@ -130,7 +135,9 @@ python scripts/identify.py train.csv --check test.csv
 
 On our test trials, the mean open-loop position error was 0.11° after 20 ms, 0.36° after 50 ms and 0.82° after 100 ms.
 
-Before using more torque, repeat a few trials at that level and compare them with the model. In our checks from 0.9 to 3.0 Nm, the measured speed change was on average within 10% of the prediction.
+The parameters also hold at high torque. In the 180 trials from 0.9 to 3.0 Nm, the measured speed change was on average within 10% of the prediction. On the 60 test trials of that set, the mean position error was 0.13° after 20 ms, 0.33° after 50 ms and 0.75° after 100 ms, about the same as at low torque. Fitting again with both sets changed these errors by less than 0.05°, so we kept the original parameters.
+
+Do the same check up to the highest torque you plan to use.
 
 ### 3. Residual learning: tried, not used
 
