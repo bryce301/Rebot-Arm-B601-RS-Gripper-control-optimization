@@ -52,15 +52,16 @@ class RobStrideStateStreamTest(unittest.TestCase):
                 self.assertAlmostEqual(state.t_mos, 25.0)
 
     def test_decode_uses_per_model_velocity_and_torque_limits(self) -> None:
-        message = make_message(ROBSTRIDE_ACTIVE_REPORT)
-        message.data = bytearray(b"\x7f\xff\xff\xfe\xff\xfe\x00\x00")
-
-        state = decode_robstride_state_message(message, "rs-06", sequence=1)
-
-        self.assertIsNotNone(state)
-        assert state is not None
-        self.assertAlmostEqual(state.vel, 20.0)
-        self.assertAlmostEqual(state.torq, 36.0)
+        for model, vmax, tmax in (("rs-00", 33, 14), ("rs-03", 20, 60),
+                                  ("rs-05", 50, 5.5), ("rs-06", 50, 36)):
+            for kind in (ROBSTRIDE_OPERATION_STATUS, ROBSTRIDE_ACTIVE_REPORT):
+                for sign in (-1, 1):
+                    with self.subTest(model=model, kind=kind, sign=sign):
+                        message = make_message(kind)
+                        message.data[2:6] = ((1 + sign) * 32767).to_bytes(2, "big") * 2
+                        state = decode_robstride_state_message(message, model, sequence=1)
+                        self.assertAlmostEqual(state.vel, sign * vmax)
+                        self.assertAlmostEqual(state.torq, sign * tmax)
 
     def test_decode_ignores_unrelated_can_frames(self) -> None:
         message = make_message(0x11)

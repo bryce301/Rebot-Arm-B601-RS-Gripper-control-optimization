@@ -22,7 +22,7 @@ class SeeedB601FollowerConfigBase:
 
     # Communication port for CAN adapter (e.g., "can0" for SocketCAN, or "/dev/ttyACM0" for Damiao serial bridge)
     port: str
-
+    
     # CAN adapter type:
     #   "socketcan"  - SocketCAN based adapters (PCAN, slcan, embedded can controller, etc.)
     #   "damiao"     - Damiao dedicated serial bridge
@@ -38,7 +38,7 @@ class SeeedB601FollowerConfigBase:
     max_relative_target: float | dict[str, float] | None = None
 
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
-
+    
     # Motor configuration must be provided by concrete subclasses.
     # Maps motor names to (send_can_id, recv_can_id)
     motor_can_ids: dict[str, tuple[int, int]] = field(default_factory=dict)
@@ -73,6 +73,7 @@ class SeeedB601FollowerBase(Robot):
     """
 
     motor_type: str = ""
+    gripper_motor_kd: float = 1.5  # motor-side damping added to a torque-mode gripper command
 
     def __init__(self, config: SeeedB601FollowerConfigBase):
         super().__init__(config)
@@ -142,21 +143,56 @@ class SeeedB601FollowerBase(Robot):
         else:
             # Default: socketcan (PCAN, slcan, etc.)
             self.bus = MotorBridgeController(channel=self.config.port)
+        
+        try:
+            self._add_motors_to_bus()
 
-        self._add_motors_to_bus()
+            if not self.is_calibrated and calibrate:
+                logger.info(
+                    "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
+                )
+                self.calibrate()
 
-        if not self.is_calibrated and calibrate:
-            logger.info(
-                "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
-            )
-            self.calibrate()
+            for cam in self.cameras.values():
+                cam.connect()
 
-        for cam in self.cameras.values():
-            cam.connect()
-
-        self.configure()
+            self.configure()
+        except BaseException:
+            self._cleanup_failed_connect()
+            raise
 
         logger.info(f"{self} connected.")
+
+    def _cleanup_failed_connect(self) -> None:
+        """Best-effort cleanup for partially initialized hardware resources."""
+        try:
+            self._configure_before_disconnect()
+        except Exception:
+            logger.exception("Failed to stop model-specific resources after connect error")
+
+        for motor in self.motors.values():
+            try:
+                motor.disable()
+            except Exception:
+                logger.exception("Failed to disable a motor after connect error")
+            try:
+                motor.close()
+            except Exception:
+                logger.exception("Failed to close a motor after connect error")
+
+        if self.bus is not None:
+            try:
+                self.bus.close()
+            except Exception:
+                logger.exception("Failed to close CAN bus after connect error")
+            self.bus = None
+
+        for camera in self.cameras.values():
+            try:
+                if camera.is_connected:
+                    camera.disconnect()
+            except Exception:
+                logger.exception("Failed to disconnect a camera after connect error")
 
     @property
     def is_calibrated(self) -> bool:
@@ -174,7 +210,7 @@ class SeeedB601FollowerBase(Robot):
                 return
 
         logger.info(f"\nRunning calibration for {self}")
-
+        
         self.bus.disable_all()
 
         print(
@@ -187,7 +223,7 @@ class SeeedB601FollowerBase(Robot):
         for motor in self.motors.values():
             motor.set_zero_position()
             time.sleep(LONG_TIMEOUT_SEC)
-
+        
         logger.info("Arm zero position set.")
 
         logger.info("Setting range: -90° to +90° by default for all joints")
@@ -426,31 +462,43 @@ class SeeedB601FollowerBase(Robot):
             logger.warning(f"can bus poll feedback failed.")
         return {name: motor.get_state() for name, motor in self.motors.items()}
 
+    def check_motor_temperatures(self, states: dict[str, Any | None] | None = None) -> None:
+        """Raise on over-temperature using an existing state snapshot when available."""
+        if self._in_safe_zero:
+            return
+
+        alarm_threshold_c = 80.0
+        overheat_threshold_c = 100.0
+        if states is None:
+            states = self.get_motor_states()
+        for motor_name, state in states.items():
+            if state is None:
+                continue
+            temp_c = float(state.t_mos)
+            if temp_c > alarm_threshold_c:
+                print(f"[HIGH TEMP] {motor_name} t_mos={temp_c:.2f}C > {alarm_threshold_c:.2f}C")
+            if temp_c > overheat_threshold_c:
+                logger.error(
+                    "Overheat detected in send_action: %s t_mos=%.2fC > %.2fC.",
+                    motor_name,
+                    temp_c,
+                    overheat_threshold_c,
+                )
+                raise KeyboardInterrupt("Overheat detected")
+
     def send_action(
         self,
-        action: RobotAction
+        action: RobotAction,
+        *,
+        send_gripper: bool = True,
+        check_temperature: bool = True,
     ) -> RobotAction:
         """Send action command to robot."""
         if not self.is_connected:
             raise DeviceNotConnectedError(f"{self} is not connected.")
 
-        if not self._in_safe_zero:
-            alarm_threshold_c = 80.0
-            overheat_threshold_c = 100.0
-            temperatures = self._read_motor_temperatures()
-            for motor_name, temp_c in temperatures.items():
-                if temp_c > alarm_threshold_c:
-                    print(
-                        f"[HIGH TEMP] {motor_name} t_mos={temp_c:.2f}C > {alarm_threshold_c:.2f}C"
-                    )
-                if temp_c > overheat_threshold_c:
-                    logger.error(
-                        "Overheat detected in send_action: %s t_mos=%.2fC > %.2fC.",
-                        motor_name,
-                        temp_c,
-                        overheat_threshold_c,
-                    )
-                    raise KeyboardInterrupt("Overheat detected")
+        if check_temperature:
+            self.check_motor_temperatures()
 
         goal_pos = {key.removesuffix(".pos"): val for key, val in action.items() if key.endswith(".pos")}
 
@@ -499,7 +547,7 @@ class SeeedB601FollowerBase(Robot):
                 for motor_name, state in self.get_motor_states().items()
                 if state is not None
             }
-
+            
             goal_present_pos = {key: (g_pos, present_pos.get(key, g_pos)) for key, g_pos in goal_pos.items()}
             goal_pos = ensure_safe_goal_position(goal_present_pos, self.config.max_relative_target)
 
@@ -522,6 +570,8 @@ class SeeedB601FollowerBase(Robot):
             motor = self.motors.get(motor_name)
             if motor is not None:
                 if motor_name == FOLLOWER_GRIPPER_MOTOR:
+                    if not send_gripper:
+                        continue
                     if self.motor_type == "rs":
                         gripper_control_mode = getattr(
                             self.config, "gripper_control_mode", "torque"
@@ -541,7 +591,7 @@ class SeeedB601FollowerBase(Robot):
                             tau_ff = self.mit_output_torque_limit(motor, pos_rad)
                             if tau_ff is None:
                                 tau_ff = 0.0
-                            motor.send_mit(0, 0, 0, 1.5, tau_ff)
+                            motor.send_mit(0, 0, 0, self.gripper_motor_kd, tau_ff)
                             logger.debug(
                                 f"Sent MIT torque command to {motor_name}: "
                                 f"target={position_degrees:.2f}°, tau_ff={tau_ff:.2f}"
@@ -562,11 +612,128 @@ class SeeedB601FollowerBase(Robot):
                         motor.send_pos_vel(pos_rad, 32)
                         logger.debug(f"Sent POS_VEL command to {motor_name}: target={pos_rad:.2f},pos={position_degrees:.2f}°, vel={vel_deg_s:.2f}°/s")
 
-        # motorbridge sends packets mostly synchronously here over loop,
+        # motorbridge sends packets mostly synchronously here over loop, 
         # so we don't need a bulk send command through ctypes.
 
-        self._last_sent_goal_pos_deg.update(goal_pos)
-        return {f"{motor}.pos": val for motor, val in goal_pos.items()}
+        sent_goal_pos = {
+            motor_name: value
+            for motor_name, value in goal_pos.items()
+            if send_gripper or motor_name != FOLLOWER_GRIPPER_MOTOR
+        }
+        self._last_sent_goal_pos_deg.update(sent_goal_pos)
+        actual_goal_pos = dict(goal_pos)
+        if not send_gripper and FOLLOWER_GRIPPER_MOTOR in actual_goal_pos:
+            actual_goal_pos[FOLLOWER_GRIPPER_MOTOR] = self._last_sent_goal_pos_deg.get(
+                FOLLOWER_GRIPPER_MOTOR,
+                actual_goal_pos[FOLLOWER_GRIPPER_MOTOR],
+            )
+        return {f"{motor}.pos": val for motor, val in actual_goal_pos.items()}
+
+    def send_motor_space_action(
+        self,
+        action: RobotAction,
+        *,
+        send_gripper: bool = True,
+        check_temperature: bool = True,
+    ) -> RobotAction:
+        """Send an action already expressed in follower motor-space degrees.
+
+        Unlike :meth:`send_action`, this method deliberately does not apply
+        ``joint_directions``.  Recorded LeRobot actions are the mapped/clipped
+        values returned by ``send_action`` and therefore already use this
+        coordinate system.  Policy deployment must use this method to avoid a
+        second sign flip on J3/J4/J5 and a second x6 scale on the gripper.
+        """
+        if not self.is_connected:
+            raise DeviceNotConnectedError(f"{self} is not connected.")
+
+        expected_keys = {f"{name}.pos" for name in self.motor_names}
+        actual_keys = set(action)
+        if actual_keys != expected_keys:
+            missing = sorted(expected_keys - actual_keys)
+            extra = sorted(actual_keys - expected_keys)
+            raise ValueError(
+                "motor-space action keys do not match configured motors: "
+                f"missing={missing}, extra={extra}"
+            )
+
+        if check_temperature:
+            self.check_motor_temperatures()
+
+        goal_pos: dict[str, float] = {}
+        for motor_name in self.motor_names:
+            value = float(action[f"{motor_name}.pos"])
+            if not math.isfinite(value):
+                raise ValueError(f"non-finite motor-space target for {motor_name}: {value!r}")
+            if motor_name in self.config.joint_limits:
+                lower, upper = self.config.joint_limits[motor_name]
+                clipped = max(float(lower), min(float(upper), value))
+                if clipped != value:
+                    logger.warning(
+                        "Clipped motor-space target %s from %.3f to %.3f deg",
+                        motor_name,
+                        value,
+                        clipped,
+                    )
+                value = clipped
+            goal_pos[motor_name] = value
+
+        for motor_name, position_degrees in goal_pos.items():
+            if motor_name == FOLLOWER_GRIPPER_MOTOR and not send_gripper:
+                continue
+            motor = self.motors.get(motor_name)
+            if motor is None:
+                raise RuntimeError(f"motor {motor_name!r} is not available")
+
+            position_rad = math.radians(position_degrees)
+            if motor_name == FOLLOWER_GRIPPER_MOTOR:
+                gripper_control_mode = getattr(self.config, "gripper_control_mode", "torque")
+                if self.motor_type == "rs" and gripper_control_mode == "position_mit":
+                    motor.send_mit(
+                        position_rad,
+                        0.0,
+                        float(self.config.gripper_position_mit_kp),
+                        float(self.config.gripper_position_mit_kd),
+                        0.0,
+                    )
+                elif self.motor_type == "rs":
+                    tau_ff = self.mit_output_torque_limit(motor, position_rad) or 0.0
+                    motor.send_mit(0.0, 0.0, 0.0, self.gripper_motor_kd, float(tau_ff))
+                else:
+                    idx = self.motor_names.index(motor_name)
+                    vel_deg_s = (
+                        self.config.pos_vel_velocity[idx]
+                        if isinstance(self.config.pos_vel_velocity, list)
+                        else self.config.pos_vel_velocity
+                    )
+                    motor.send_force_pos(
+                        position_rad,
+                        math.radians(float(vel_deg_s)),
+                        self.config.force_pos_torque_ration,
+                    )
+            elif self.motor_type == "rs":
+                motor.send_mit(
+                    position_rad,
+                    0.0,
+                    float(getattr(self.config, "mit_kp", {}).get(motor_name, 0.0)),
+                    float(getattr(self.config, "mit_kd", {}).get(motor_name, 0.0)),
+                    0.0,
+                )
+            else:
+                motor.send_pos_vel(position_rad, 32)
+
+        sent_goal_pos = {
+            name: value
+            for name, value in goal_pos.items()
+            if send_gripper or name != FOLLOWER_GRIPPER_MOTOR
+        }
+        self._last_sent_goal_pos_deg.update(sent_goal_pos)
+        if not send_gripper:
+            goal_pos[FOLLOWER_GRIPPER_MOTOR] = self._last_sent_goal_pos_deg.get(
+                FOLLOWER_GRIPPER_MOTOR,
+                goal_pos[FOLLOWER_GRIPPER_MOTOR],
+            )
+        return {f"{name}.pos": value for name, value in goal_pos.items()}
 
     def disconnect(self):
         """Disconnect from robot."""
@@ -586,7 +753,7 @@ class SeeedB601FollowerBase(Robot):
                 motor.disable()
             motor.clear_error()
             motor.close()
-
+        
         self.bus.close()
         self.bus = None
 

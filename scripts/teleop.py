@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Teleoperate B601-RS with direct MIT gripper position control and 0x700B limiting."""
+"""Teleoperate B601-RS with a tracking MPC or impedance control on the gripper."""
 
 from __future__ import annotations
 
@@ -14,8 +14,18 @@ from typing import Any
 from lerobot_robot_seeed_b601.config_seeed_b601_rs_follower import (
     SeeedB601RSFollowerConfig,
 )
-from lerobot_robot_seeed_b601.seeed_b601_rs_follower import (
-    SeeedB601RSFollower,
+from lerobot_robot_seeed_b601.gripper_impedance import RSImpedanceFollower
+from lerobot_robot_seeed_b601.robstride_state_stream import ROBSTRIDE_MODEL_LIMITS
+from lerobot_robot_seeed_b601.gripper_mpc_follower import (
+    BRAKE,
+    DRIVE,
+    GRIP_DAMPING,
+    GRIP_NM,
+    MPC_FIELDS,
+    PLANNED,
+    SMOOTH,
+    SPEED_DEG_S,
+    MPCGripperFollower,
 )
 from lerobot_teleoperator_rebot_arm_102.config_rebot_arm_102_leader import (
     RebotArm102LeaderConfig,
@@ -36,6 +46,7 @@ CSV_FIELDS = [
     "position_error_deg",
     "position_error_rad",
     "state_velocity_rad_s",
+    "velocity_range_rad_s",
     "torque_feedback_nm",
     "mos_temperature_c",
     "status_code",
@@ -44,9 +55,13 @@ CSV_FIELDS = [
     "feedback_source",
     "mit_kp",
     "mit_kd",
-    "gripper_max_step_deg",
+    "software_limit_nm",
+    "target_velocity_rad_s",
     "tau_ff_nm",
     "torque_limit_0x700b_nm",
+    "leader_read_ms",
+    "send_action_ms",
+    *MPC_FIELDS,
 ]
 
 
@@ -61,32 +76,15 @@ def sleep_to_period(loop_start_s: float, period_s: float) -> None:
 
 
 def read_current_positions_deg(
-    robot: SeeedB601RSFollower,
-    attempts: int = 10,
+    robot: RSImpedanceFollower,
 ) -> dict[str, float]:
-    for attempt in range(1, attempts + 1):
-        try:
-            states = robot.get_motor_states()
-        except Exception:
-            states = {}
-
-        positions = {}
-        for name, state in states.items():
-            if state is not None:
-                positions[name] = math.degrees(float(state.pos))
-        if len(positions) == len(robot.motors):
-            return positions
-        if attempt < attempts:
-            time.sleep(0.02)
-
-    missing = sorted(set(robot.motors) - set(positions))
-    raise RuntimeError(f"missing RS feedback for joints: {missing}")
+    return {name: math.degrees(state.pos) for name, state in robot.get_motor_states().items()}
 
 
 class TeleopCsvLogger:
     def __init__(
         self,
-        robot: SeeedB601RSFollower,
+        robot: RSImpedanceFollower,
         writer: csv.DictWriter,
         log_file: Any,
     ) -> None:
@@ -97,7 +95,9 @@ class TeleopCsvLogger:
         self.previous_call_s: float | None = None
         self.frame = 0
 
-    def send_and_log(self, action: dict[str, float], phase: str) -> None:
+    def send_and_log(
+        self, action: dict[str, float], phase: str, leader_read_ms: float = math.nan
+    ) -> None:
         call_s = time.perf_counter()
         call_dt_s = (
             math.nan
@@ -107,23 +107,15 @@ class TeleopCsvLogger:
         self.previous_call_s = call_s
 
         sent_action = self.robot.send_action(action)
+        send_action_ms = 1000.0 * (time.perf_counter() - call_s)
         commanded_deg = float(sent_action["gripper.pos"])
         leader_gripper_deg = float(action["gripper.pos"])
-        state = self.robot.get_motor_states().get("gripper")
-
-        if state is None:
-            current_rad = math.nan
-            state_vel = math.nan
-            torque = math.nan
-            temperature = math.nan
-            status = -1
-        else:
-            current_rad = float(state.pos)
-            state_vel = float(state.vel)
-            torque = float(state.torq)
-            temperature = float(state.t_mos)
-            status = int(state.status_code)
-
+        state = self.robot.gripper_feedback
+        current_rad = float(state.pos)
+        state_vel = float(state.vel)
+        torque = float(state.torq)
+        temperature = float(state.t_mos)
+        status = int(state.status_code)
         received_s = getattr(state, "received_monotonic_s", None)
         feedback_age_ms = (
             math.nan
@@ -146,17 +138,22 @@ class TeleopCsvLogger:
                 "position_error_deg": commanded_deg - math.degrees(current_rad),
                 "position_error_rad": commanded_rad - current_rad,
                 "state_velocity_rad_s": state_vel,
+                "velocity_range_rad_s": ROBSTRIDE_MODEL_LIMITS["rs-00"][1],
                 "torque_feedback_nm": torque,
                 "mos_temperature_c": temperature,
                 "status_code": status,
                 "feedback_age_ms": feedback_age_ms,
                 "feedback_sequence": getattr(state, "sequence", -1),
                 "feedback_source": getattr(state, "source", "unknown"),
-                "mit_kp": self.robot.config.gripper_position_mit_kp,
-                "mit_kd": self.robot.config.gripper_position_mit_kd,
-                "gripper_max_step_deg": self.robot.config.gripper_max_step_deg,
-                "tau_ff_nm": 0.0,
+                "mit_kp": 0.0,
+                "mit_kd": self.robot.gripper_motor_kd,
+                "software_limit_nm": self.robot.impedance.limit,
+                "target_velocity_rad_s": self.robot.impedance.target_velocity,
+                "tau_ff_nm": self.robot.impedance.torque,
                 "torque_limit_0x700b_nm": self.robot.active_gripper_torque_limit_nm,
+                "leader_read_ms": leader_read_ms,
+                "send_action_ms": send_action_ms,
+                **getattr(self.robot, "mpc_log", {}),
             }
         )
         self.frame += 1
@@ -165,7 +162,7 @@ class TeleopCsvLogger:
 
 
 def smooth_to_leader_pose(
-    robot: SeeedB601RSFollower,
+    robot: RSImpedanceFollower,
     leader_action: dict[str, float],
     csv_logger: TeleopCsvLogger,
     fps: float,
@@ -229,17 +226,43 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--robot-port", default="can0")
     parser.add_argument("--robot-id", default="follower1")
     parser.add_argument("--can-adapter", default="socketcan", choices=["socketcan", "damiao"])
-    parser.add_argument("--fps", type=float, default=150.0)
+    parser.add_argument("--fps", type=float, default=180.0)
     parser.add_argument("--duration", type=float, default=0.0, help="Seconds; <=0 runs until Ctrl+C")
     parser.add_argument("--startup-min-duration", type=float, default=3.0)
     parser.add_argument("--startup-max-speed", type=float, default=30.0, help="Maximum follower joint speed in deg/s")
-    parser.add_argument("--gripper-kp", type=float, default=12.0)
-    parser.add_argument("--gripper-kd", type=float, default=1.8)
-    parser.add_argument("--gripper-max-step-deg", type=float, default=3.0)
-    parser.add_argument("--gripper-torque-limit", type=float, default=0.5, help="Runtime 0x700B limit in Nm")
+    parser.add_argument("--gripper-controller", choices=["mpc", "impedance"], default="mpc")
+    parser.add_argument("--gripper-drive", type=float, default=DRIVE, help="MPC drive torque, Nm")
+    parser.add_argument("--gripper-brake", type=float, default=BRAKE, help="MPC brake torque, Nm")
+    parser.add_argument(
+        "--gripper-planned-brake",
+        type=float,
+        default=PLANNED,
+        help="Braking torque in Nm assumed when deciding how early to slow down",
+    )
+    parser.add_argument(
+        "--gripper-speed", type=float, default=SPEED_DEG_S, help="MPC speed limit, deg/s"
+    )
+    parser.add_argument(
+        "--gripper-smooth",
+        type=float,
+        default=SMOOTH,
+        help="Penalty on torque changes near the target, 0 disables it",
+    )
+    parser.add_argument(
+        "--gripper-hold",
+        type=float,
+        default=GRIP_NM,
+        help="Torque in Nm kept on an object after contact, negative disables detection",
+    )
+    parser.add_argument(
+        "--gripper-hold-damping",
+        type=float,
+        default=GRIP_DAMPING,
+        help="Braking torque in Nm per rad/s while holding an object",
+    )
     parser.add_argument(
         "--out",
-        default=f"logs/gripper_position_mit_{timestamp}.csv",
+        default=str(Path(__file__).resolve().parents[1] / f"logs/gripper_{timestamp}.csv"),
     )
     parser.add_argument("--calibrate-leader", action="store_true")
     parser.add_argument("--calibrate-robot", action="store_true")
@@ -273,32 +296,32 @@ def main() -> None:
                     id=args.leader_id,
                 )
             )
-            robot = SeeedB601RSFollower(
-                SeeedB601RSFollowerConfig(
-                    port=args.robot_port,
-                    can_adapter=args.can_adapter,
-                    id=args.robot_id,
-                    disable_torque_on_disconnect=True,
-                    gripper_control_mode="position_mit",
-                    gripper_position_mit_kp=args.gripper_kp,
-                    gripper_position_mit_kd=args.gripper_kd,
-                    gripper_max_step_deg=args.gripper_max_step_deg,
-                    gripper_torque_limit_0x700b_nm=args.gripper_torque_limit,
-                )
+            config = SeeedB601RSFollowerConfig(
+                port=args.robot_port,
+                can_adapter=args.can_adapter,
+                id=args.robot_id,
+                disable_torque_on_disconnect=True,
             )
+            if args.gripper_controller == "mpc":
+                robot = MPCGripperFollower(
+                    config,
+                    drive=args.gripper_drive,
+                    brake=args.gripper_brake,
+                    planned=args.gripper_planned_brake,
+                    speed=args.gripper_speed,
+                    smooth=args.gripper_smooth,
+                    grip=args.gripper_hold if args.gripper_hold >= 0 else None,
+                    damping=args.gripper_hold_damping,
+                )
+            else:
+                robot = RSImpedanceFollower(config)
 
             print(f"Connecting leader on {args.leader_port}...")
             leader.connect(calibrate=args.calibrate_leader)
             print(f"Connecting B601-RS on {args.robot_port}...")
             robot.connect(calibrate=args.calibrate_robot)
             csv_logger = TeleopCsvLogger(robot, writer, log_file)
-
-            print(
-                "Gripper command: send_mit(target_pos, 0, "
-                f"{args.gripper_kp:g}, {args.gripper_kd:g}, 0); "
-                f"max_step={args.gripper_max_step_deg:g} deg/frame; "
-                f"verified 0x700B={robot.active_gripper_torque_limit_nm:g} Nm"
-            )
+            print(f"Gripper {args.gripper_controller}; 0x700B readback={robot.active_gripper_torque_limit_nm:g} Nm")
             print("Keep the leader still during the startup transition.")
             leader_pose = leader.get_action()
             smooth_to_leader_pose(
@@ -315,19 +338,24 @@ def main() -> None:
             start_s = time.perf_counter()
             while args.duration <= 0.0 or time.perf_counter() - start_s < args.duration:
                 loop_start_s = time.perf_counter()
-                csv_logger.send_and_log(leader.get_action(), "teleop")
+                action = leader.get_action()
+                read_ms = 1000.0 * (time.perf_counter() - loop_start_s)
+                csv_logger.send_and_log(action, "teleop", read_ms)
                 sleep_to_period(loop_start_s, period_s)
 
         except KeyboardInterrupt:
             print("\nTeleoperation stopped.")
         finally:
-            log_file.flush()
             try:
+                if robot is not None and robot.is_connected:
+                    try:
+                        if not robot._emergency_disable_requested:
+                            robot.motors["gripper"].send_mit(0, 0, 0, robot.impedance.damping, 0)
+                    finally:
+                        robot.disconnect()
+            finally:
                 if leader is not None and leader.is_connected:
                     leader.disconnect()
-            finally:
-                if robot is not None and robot.is_connected:
-                    robot.disconnect()
 
     frames = 0 if csv_logger is None else csv_logger.frame
     print(f"Saved {frames} gripper frames to {out_path}")

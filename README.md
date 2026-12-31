@@ -1,104 +1,176 @@
-# reBot Arm B601-RS 夹爪控制
+# reBot Arm B601-RS Gripper Control
 
-目前Seeed官方的夹爪使用前馈控制，存在扭矩小-速度小不跟手/扭矩大-速度大-容易损坏夹爪的情况。此优化是基于 Seeed B601-RS LeRobot 插件修改的夹爪控制版本。在保持 leader 实时跟随的同时，使用 MIT 位置控制夹爪，并通过 RobStride `0x700B` 限制电机最大力矩。
+**English** | [中文](README_zh.md)
 
-## 当前控制逻辑
+A torque MPC for the RS-00 gripper of the reBot Arm B601-RS, packaged with the LeRobot follower driver and a teleoperation script. The gripper follows the leader quickly when it is empty and holds objects gently.
 
-- 夹爪命令：`send_mit(target_pos_rad, 0, kp, kd, 0)`
-- 默认增益：`kp=12`、`kd=1.8`
-- 默认 `0x700B` 力矩限制：`0.5 N.m`
-- 夹爪软件角度范围：`0~265 deg`
-- 夹爪目标最大变化：`3 deg/frame`（相对上一帧已发送目标）
-- 启动遥操作前，RS 会使用 minimum-jerk 轨迹平滑移动到 leader 当前姿态
-- 遥操作、录制和回放均可记录 RS 实际角度、速度、力矩和反馈时间戳
+## Why
 
-> `0x700B` 是电机端持续生效的参数，程序退出后不会自动恢复。若更换机械臂，应重新评估力矩限制。
+The stock B601-RS gripper controller is a spring-damper law with a torque limit. The same limit decides how fast the gripper moves and how hard it presses, so a low limit feels slow and a high limit grips hard. This controller treats free motion and holding separately.
 
-## 安装
+| | Stock control law | This controller |
+|---|---|---|
+| Top speed on our gripper | 228 °/s | 757 °/s |
+| Torque while moving | up to 3.5 Nm | up to 3.0 Nm |
+| Torque while holding an object | up to 1.0 Nm | 0.2 Nm |
+| Braking before the target | none planned | planned from a motor model |
 
-已安装 LeRobot 环境时：
+Speeds were measured on one arm during teleoperation with the leader moving faster than the gripper. The stock law was run with its default gains and limits.
+
+- **Fast when empty.** It uses the full torque to accelerate and to brake, up to 750 °/s.
+- **No visible overshoot.** In 42 stops from 650–757 °/s onto a steady target, the gripper passed the target by at most 0.5°. All of these targets were near the ends of travel.
+- **Gentle on objects.** Contact is detected from the motion, without a force sensor. The commanded torque drops below 1 Nm within 30 ms of detection and settles at 0.2 Nm in about 0.2–0.3 s.
+
+## How it works
+
+The motor runs in MIT mode with KP = KD = 0. Every control cycle sends one signed feedforward torque:
+
+1. **Delay compensation.** Feedback is a few milliseconds old. The torques sent since then are replayed through the motor model to estimate the current position and speed.
+2. **Tracking MPC.** 244 candidate torque plans are simulated 60 ms ahead. Plans that could not stop before the end of travel, or that exceed the speed limit, are rejected. The first torque of the best plan is sent. Solving takes about 0.3 ms on a desktop CPU.
+3. **Contact detection.** The gripper has met an object if it is much slower than the model predicts (2.0 Nm of unexplained resistance over 4 cycles), or if it is pushed for 45 ms without moving.
+4. **Hold.** The torque becomes 0.2 Nm towards the object plus damping against the motion. Opening the leader 2° past the contact point releases it.
+
+## Install
+
+Needs Linux with SocketCAN, Python 3.10+, LeRobot and MotorBridge 0.5+. Tested with LeRobot 0.5.2 and Python 3.12.
 
 ```bash
-conda activate lerobot
-git clone https://github.com/bryce301/Rebot-Arm-B601-RS-.git
-cd Rebot-Arm-B601-RS-
+git clone https://github.com/bryce301/Rebot-Arm-B601-RS-Gripper-control-optimization.git
+cd Rebot-Arm-B601-RS-Gripper-control-optimization
 pip install -e .
 pip install lerobot-teleoperator-rebot-arm-102
 ```
 
-主要依赖为 Python 3.10+、LeRobot 0.4+、MotorBridge 0.4.9+ 和 python-can。
-
-## 配置 CAN
-
-本项目使用 SocketCAN，B601-RS 波特率为 1 Mbps：
+Bring up the CAN bus:
 
 ```bash
 sudo ip link set can0 down 2>/dev/null
 sudo ip link set can0 type can bitrate 1000000
 sudo ip link set can0 up
-ip -details link show can0
 ```
 
-正常状态应包含 `UP`、`LOWER_UP`、`ERROR-ACTIVE` 和 `bitrate 1000000`。
+## Run
 
-## 遥操作
-
-默认 leader 为 `/dev/ttyUSB0`，RS 为 `can0`，控制频率为 150 Hz：
+> Clear the workspace and keep the power switch within reach. The gripper is fast. The whole arm moves to the leader pose at startup and returns to zero on exit.
 
 ```bash
-python scripts/rebot_teleop_position_gripper.py \
-  --leader-port /dev/ttyUSB0 \
-  --robot-port can0 \
-  --gripper-kp 12 \
-  --gripper-kd 1.8 \
-  --gripper-max-step-deg 3 \
-  --gripper-torque-limit 0.5
+python scripts/teleop.py --leader-port /dev/ttyUSB0 --robot-port can0
 ```
 
-遥操作日志默认写入 `logs/`。按 `Ctrl+C` 停止。
+Press `Ctrl+C` to stop. A CSV log is written to `logs/`. Add `--gripper-controller impedance` to compare with the stock control law.
 
-## 录制关节轨迹
+To use the controller in your own LeRobot code, replace the follower class:
 
-下面录制 60 秒，频率为 150 Hz：
+```python
+from lerobot_robot_seeed_b601 import SeeedB601RSFollowerConfig
+from lerobot_robot_seeed_b601.gripper_mpc_follower import MPCGripperFollower
+
+robot = MPCGripperFollower(SeeedB601RSFollowerConfig(port="can0", id="follower1"))
+robot.connect()
+robot.send_action(action)  # call at about 180 Hz
+```
+
+The gripper motor stops by itself after 0.25 s without a command, so a hung program cannot leave torque applied. Call `robot.keep_alive()` whenever you pause sending actions.
+
+## Parameters
+
+| Option | Default | Meaning |
+|---|---:|---|
+| `--gripper-drive` | 3.0 Nm | Accelerating torque |
+| `--gripper-brake` | 3.0 Nm | Braking torque |
+| `--gripper-planned-brake` | 2.0 Nm | Braking torque assumed when planning. Higher brakes later and leaves less margin |
+| `--gripper-speed` | 750 °/s | Speed limit |
+| `--gripper-smooth` | 0.002 | Cost on torque changes near the target. Higher is smoother and slightly slower |
+| `--gripper-hold` | 0.2 Nm | Torque kept on an object. Negative disables contact detection |
+| `--gripper-hold-damping` | 0.32 Nm·s/rad | Damping while holding |
+
+Motor model, in [`rs00_gripper_mpc/model.py`](rs00_gripper_mpc/model.py):
+
+| Parameter | Value |
+|---|---:|
+| Inertia | 0.0221 kg·m² |
+| Viscous friction | 0.0261 Nm·s/rad |
+| Coulomb friction, opening / closing | 0.069 / 0.094 Nm |
+| Torque needed to start moving | 0.54 Nm |
+
+These are effective values that relate the commanded torque to the motion. They were identified on one gripper. Start with low torque on yours, and identify it again if the fingers or the transmission differ.
+
+## Reproduce it
+
+### 1. Record torque trials
+
+Remove any object and command the motor directly with KP = KD = 0. Log every control cycle at about 200 Hz: send time, commanded torque, position and speed. Use these trial types, in both directions:
+
+| Trial | What it identifies |
+|---|---|
+| Short pulses at several torques | Inertia |
+| Acceleration to different speeds, up to the highest you will use | Friction over the speed range |
+| Changing torque within one trial, coasting at zero torque, reverse braking | Friction and braking behaviour |
+| Slow torque ramps from rest at different positions | Torque needed to start moving |
+
+We used 175 trials with torques up to 1.4 Nm and split them by whole trials: 91 for fitting, 43 for validation and 41 for the final test.
+
+Begin with low torque and short moves. Stop each trial with motor-side damping, and leave enough room before the ends of travel.
+
+### 2. Identify the classical model
+
+The model has five parameters:
+
+```text
+inertia · dv/dt = torque − viscous · v − Coulomb friction
+no motion while |torque| < starting torque and |v| ≈ 0
+```
+
+Fit them by simulating each trial forward and minimising the position and speed errors over many steps. Differentiating the speed signal is too noisy. Put the trials in one CSV, using the format described at the top of the script:
 
 ```bash
-mkdir -p recordings
-python scripts/rebot_record_teleop.py \
-  --leader-port /dev/ttyUSB0 \
-  --robot-port can0 \
-  --fps 150 \
-  --duration 60 \
-  --out recordings/demo.npz
+pip install -e ".[identify]"
+python scripts/identify.py train.csv --check test.csv
 ```
 
-录制文件同时保存发送给 RS 的目标角度 `rs_target_pos_rad` 和 RS 反馈角度 `rs_actual_pos_rad`。默认回放目标角度。
+On our test trials, the mean open-loop position error was 0.11° after 20 ms, 0.36° after 50 ms and 0.82° after 100 ms.
 
-## 回放
+Before using more torque, repeat a few trials at that level and compare them with the model. In our checks from 0.9 to 3.0 Nm, the measured speed change was on average within 10% of the prediction.
 
-回放前，机械臂会先平滑回到零位，再平滑移动到录制第一帧：
+### 3. Residual learning: tried, not used
 
-```bash
-python scripts/rebot_replay.py \
-  --robot-port can0 \
-  --file recordings/demo.npz \
-  --source rs_target_pos_rad \
-  --fps 150 \
-  --log-out logs/demo_replay.npz
-```
+We trained a small network (6→32→32→1) to correct the classical model by up to ±0.35 Nm. It predicted recorded motion better, but controlled the gripper worse in simulation:
 
-## 分析反馈延迟
+| | Classical | Classical + residual |
+|---|---:|---:|
+| Position error after 100 ms, test trials | 0.82° | 0.56° |
+| Final position error, simulated moves | 0.19° | 0.65° |
+| Final position error with 5 ms of unmodelled delay | 0.16° | 1.13° |
+| Simulated moves that settled on target, same delay | 11 of 11 | 9 of 11 |
 
-```bash
-python scripts/analyze_feedback_freshness.py recordings/demo.npz
-```
+This comparison used an earlier MPC for single moves. The controller here uses only the classical model, which also keeps it simple and dependent on NumPy alone.
 
-## 安全说明
+### 4. Build and tune the controller
 
-- 首次运行应清空机械臂工作范围，并准备断电或急停。
-- `0.5 N.m` 是当前测试参数，不代表所有夹爪、传动或物体都安全。
-- 增大 `kp` 会提高位置响应，也可能增加碰撞冲击；增大 `kd` 会提高阻尼。
-- 运行前确认 leader 和 RS 零位、方向映射及关节限位正确。
+1. Put the identified values in `PARAMS` in `rs00_gripper_mpc/model.py`.
+2. Without an object, start at low torque and speed (for example `--gripper-drive 1 --gripper-brake 1 --gripper-planned-brake 0.6 --gripper-speed 300`). Raise them step by step.
+3. Raise `--gripper-planned-brake` until stops are quick, and lower it if the gripper overshoots.
+4. Raise `--gripper-smooth` if the torque chatters while following.
+5. Watch `mpc_blocking_nm` in the log during fast empty moves. The contact threshold `BLOCKED_NM` must stay above its peak.
+6. Then grasp objects and adjust `--gripper-hold`.
 
-## 来源
+## Limitations
 
-机器人插件基于 [Seeed-Projects/lerobot-robot-seeed-b601](https://github.com/Seeed-Projects/lerobot-robot-seeed-b601)，许可证见 [LICENSE](LICENSE)。本仓库增加了 MIT 位置夹爪、`0x700B` 写入与回读验证、时间戳反馈及配套遥操作/录制/回放脚本。
+- The impact itself still causes a short torque peak, because the moving parts must be stopped. The controller reduces what follows.
+- If the leader reverses during a full-speed move, the gripper needs some distance to brake and can run up to about 20° past the turning point.
+- At speeds above 750 °/s the leader outruns the gripper, and the gripper catches up.
+- 0.2 Nm may be too little for heavy or slippery objects.
+
+## Repository
+
+| Path | Content |
+|---|---|
+| `rs00_gripper_mpc/` | Motor model and controller. NumPy only, no hardware access |
+| `lerobot_robot_seeed_b601/` | LeRobot follower driver. `gripper_mpc_follower.py` connects the controller |
+| `scripts/teleop.py` | Teleoperation with a reBot Arm 102 leader |
+| `scripts/identify.py` | Parameter identification |
+| `tests/` | Offline tests: `pip install -e ".[identify,test]" && python -m pytest` |
+
+## Credits
+
+The driver is based on [Seeed-Projects/lerobot-robot-seeed-b601](https://github.com/Seeed-Projects/lerobot-robot-seeed-b601). MIT license, see [LICENSE](LICENSE).
