@@ -84,6 +84,8 @@ The gripper motor stops by itself after 0.25 s without a command, so a hung prog
 | `--gripper-hold` | 0.2 Nm | Torque kept on an object. Negative disables contact detection |
 | `--gripper-hold-damping` | 0.32 Nm·s/rad | Damping while holding |
 
+Set `--gripper-hold` to suit the object: lower it for light or fragile objects, and raise it for heavy or slippery ones.
+
 Motor model, in [`rs00_gripper_mpc/model.py`](rs00_gripper_mpc/model.py):
 
 | Parameter | Value |
@@ -160,13 +162,6 @@ This comparison used an earlier MPC for single moves. The controller here uses o
 4. Raise `--gripper-smooth` if the torque chatters while following.
 5. Watch `mpc_blocking_nm` in the log during fast empty moves. The contact threshold `BLOCKED_NM` must stay above its peak.
 6. Then grasp objects and adjust `--gripper-hold`.
-
-## Limitations
-
-- The impact itself still causes a short torque peak, because the moving parts must be stopped. The controller reduces what follows.
-- If the leader reverses during a full-speed move, the gripper needs some distance to brake and can run up to about 20° past the turning point.
-- At speeds above 750 °/s the leader outruns the gripper, and the gripper catches up.
-- 0.2 Nm may be too little for heavy or slippery objects.
 
 ## Repository
 

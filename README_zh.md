@@ -84,6 +84,8 @@ robot.send_action(action)  # 以约 180 Hz 调用
 | `--gripper-hold` | 0.2 N·m | 夹住物体后的力矩。设为负数则关闭接触检测 |
 | `--gripper-hold-damping` | 0.32 N·m·s/rad | 夹持时的阻尼 |
 
+静态夹持力矩 `--gripper-hold` 可以根据要夹的物体调整：很轻、很脆的东西就调小，较重、较滑的东西就调大。
+
 电机模型在 [`rs00_gripper_mpc/model.py`](rs00_gripper_mpc/model.py)：
 
 | 参数 | 值 |
@@ -160,13 +162,6 @@ python scripts/identify.py train.csv --check test.csv
 4. 跟随时力矩来回抖动，就增大 `--gripper-smooth`。
 5. 空载快速开合，看日志里的 `mpc_blocking_nm`。接触阈值 `BLOCKED_NM` 必须高于它的峰值。
 6. 最后再夹物体，调整 `--gripper-hold`。
-
-## 局限
-
-- 撞上物体的瞬间仍有短暂的力矩峰值，因为运动部件需要被停下来。控制器减小的是撞击之后的力矩。
-- 夹爪全速运动时主臂突然反向，夹爪需要一段刹车距离，最多会越过折返点约 20°。
-- 主臂对应的速度超过 750 °/s 时，夹爪会先落后，再追上。
-- 物体较重或较滑时，0.2 N·m 可能不够。
 
 ## 仓库结构
 
